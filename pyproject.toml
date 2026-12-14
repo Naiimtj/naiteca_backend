@@ -1,0 +1,33 @@
+[project]
+name = "naiteca-backend"
+version = "1.0.0"
+description = "Naiteca online library API (FastAPI)"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "alembic>=1.20.0",
+    "bcrypt>=5.0.0",
+    "cryptography>=50.0.1",
+    "defusedxml>=0.7.1",
+    "email-validator>=2.3.0",
+    "fastapi>=0.141.1",
+    "libarchive-c>=5.3",
+    "mobi>=0.4.1",
+    "pillow>=12.3.0",
+    "pydantic-settings>=2.15.0",
+    "pyjwt>=2.14.0",
+    "pymysql>=1.2.3",
+    "pypdfium2>=5.13.0",
+    "smbprotocol>=1.15.0,<2.0",
+    "sqlalchemy>=2.0.54",
+    "uvicorn[standard]>=0.53.0",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.13.1",
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+]

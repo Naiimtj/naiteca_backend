@@ -1,0 +1,166 @@
+name: naiteca-backend
+
+services:
+  db:
+    image: mysql:8.4
+    restart: 'no'
+    command:
+      [
+        '--character-set-server=utf8mb4',
+        '--collation-server=utf8mb4_0900_ai_ci',
+      ]
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-naiteca}
+      MYSQL_USER: ${MYSQL_USER:-naiteca}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      TZ: ${TZ:-Europe/Madrid}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    ports:
+      - '127.0.0.1:${NAITECA_MYSQL_PORT:-3308}:3306'
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'mysqladmin ping -h 127.0.0.1 -u root -p"$$MYSQL_ROOT_PASSWORD" --silent',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks:
+      - private
+
+  api:
+    build:
+      context: .
+    restart: 'no'
+    environment:
+      MYSQL_HOST: db
+      MYSQL_PORT: '3306'
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-naiteca}
+      MYSQL_USER: ${MYSQL_USER:-naiteca}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      COOKIE_SECURE: 'true'
+      CORS_ORIGINS: '${CORS_ORIGINS:-[]}'
+      INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      DATA_DIR: /data
+      CACHE_DIR: /cache
+      BACKUP_DIR: /backups
+      SCAN_ON_STARTUP: ${SCAN_ON_STARTUP:-false}
+      SCAN_INTERVAL_MINUTES: ${SCAN_INTERVAL_MINUTES:-0}
+      PREVIEW_CACHE_MAX_MB: ${PREVIEW_CACHE_MAX_MB:-2048}
+      NAS_CACHE_MAX_MB: ${NAS_CACHE_MAX_MB:-2048}
+      NAS_MAX_FILE_MB: ${NAS_MAX_FILE_MB:-2048}
+      DOCS_ENABLED: ${NAITECA_DOCS_ENABLED:-false}
+      TZ: ${TZ:-Europe/Madrid}
+    volumes:
+      - ${NAITECA_DATA_DIR:-./data}:/data
+      - api_cache:/cache
+      - ./backups:/backups
+    ports:
+      - '127.0.0.1:${NAITECA_API_PORT:-8010}:8000'
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      private: {}
+      proxy:
+        aliases:
+          - naiteca-api
+
+  gateway:
+    build:
+      context: ./deploy
+      dockerfile: Dockerfile
+    profiles: ['nginx']
+    restart: 'no'
+    environment:
+      VIRTUAL_HOST: ${VIRTUAL_HOST:-}
+      LETSENCRYPT_HOST: ${LETSENCRYPT_HOST:-}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:-}
+      VIRTUAL_PORT: '80'
+    ports:
+      - '127.0.0.1:${NAITECA_WEB_PORT:-8082}:80'
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1/healthz']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - private
+      - proxy
+
+  caddy:
+    image: caddy:2.10-alpine
+    profiles: ['caddy']
+    restart: 'no'
+    environment:
+      NAITECA_DOMAIN: ${NAITECA_DOMAIN:-}
+      NAITECA_TLS_EMAIL: ${NAITECA_TLS_EMAIL:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - private
+
+  backup:
+    build:
+      context: ./backup
+    restart: 'no'
+    environment:
+      MYSQL_HOST: db
+      MYSQL_PORT: '3306'
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-naiteca}
+      MYSQL_USER: ${MYSQL_USER:-naiteca}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
+      BACKUP_KEEP_MONTHLY: ${BACKUP_KEEP_MONTHLY:-12}
+      BACKUP_KEEP_YEARLY: ${BACKUP_KEEP_YEARLY:-5}
+      TZ: ${TZ:-Europe/Madrid}
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - private
+
+networks:
+  private:
+    driver: bridge
+  proxy:
+    external: true
+    name: ${NAITECA_PROXY_NETWORK:-server_proxy}
+
+volumes:
+  mysql_data:
+  api_cache:
+  caddy_data:
+  caddy_config:
