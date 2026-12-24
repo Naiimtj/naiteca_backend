@@ -3,7 +3,7 @@ import shutil
 
 from sqlalchemy import func, select
 
-from app.models import Author, Book, Collection, Library
+from app.models import Author, Book, Collection, Library, User, UserBookState
 from app.services import covers
 from app.services.scanner import scan_manager
 from tests import factories
@@ -257,6 +257,123 @@ def test_moved_file_keeps_its_identity(scanned, db):
     assert moved.relative_path == "Tolkien/El Hobbit - J. R. R. Tolkien.epub"
     assert moved.collection.name == "Tolkien"
     assert moved.missing is False
+
+
+def test_replaced_chapter_keeps_identity_and_progress(scanned, db):
+    original = _books(db)["Spy Family - Tomo 01 (#001-005).cbz"]
+    user = User(username="reader", display_name="Reader", password_hash="test")
+    db.add(user)
+    db.flush()
+    db.add(UserBookState(user_id=user.id, book_id=original.id, status="read"))
+    db.commit()
+
+    path = scanned / "Comics" / "Spy Family" / original.filename
+    path.unlink()
+    replacement = path.with_name("Spy Family - Capítulo 001.cbz")
+    factories.make_cbz(replacement, pages=12)
+
+    status = scan_manager.run()
+
+    assert (status.added, status.removed) == (0, 0)
+    db.expire_all()
+    replaced = db.get(Book, original.id)
+    assert replaced.relative_path == "Spy Family/Spy Family - Capítulo 001.cbz"
+    assert replaced.missing is False
+    assert db.get(UserBookState, (user.id, original.id)).status == "read"
+
+    new_chapter = replacement.with_name("Spy Family - Capítulo 003.cbz")
+    factories.make_cbz(new_chapter, pages=14)
+    status = scan_manager.run()
+    assert (status.added, status.removed) == (1, 0)
+    added = db.scalar(select(Book).where(Book.filename == new_chapter.name))
+    assert added.id != original.id
+    assert added.series_index == 3
+    assert db.get(UserBookState, (user.id, original.id)).status == "read"
+
+
+def test_replaced_chapter_uses_embedded_number_and_old_filename(scanned, db):
+    original = _books(db)["Spy Family - Tomo 01 (#001-005).cbz"]
+    original.series_index = None
+    db.commit()
+
+    path = scanned / "Comics" / "Spy Family" / original.filename
+    path.unlink()
+    replacement = path.with_name("Spy Family - Reedición.cbz")
+    factories.make_cbz(
+        replacement,
+        pages=12,
+        comicinfo="<ComicInfo><Series>Spy Family</Series><Number>1</Number></ComicInfo>",
+    )
+
+    status = scan_manager.run()
+
+    assert (status.added, status.removed) == (0, 0)
+    db.expire_all()
+    replaced = db.get(Book, original.id)
+    assert replaced.relative_path == "Spy Family/Spy Family - Reedición.cbz"
+    assert replaced.series_index == 1
+
+
+def test_scan_repairs_a_replacement_already_imported_as_new(scanned, db):
+    original = _books(db)["Spy Family - Tomo 01 (#001-005).cbz"]
+    old_added_at = original.added_at
+    users = [
+        User(username="old-progress", display_name="Old Progress", password_hash="test"),
+        User(username="current-progress", display_name="Current Progress", password_hash="test"),
+    ]
+    db.add_all(users)
+    db.flush()
+    db.add_all([
+        UserBookState(
+            user_id=users[0].id, book_id=original.id, status="read",
+            is_favorite=True, reading_page=8, reading_total=12, bookmarks=[1.0, 5.5],
+        ),
+        UserBookState(
+            user_id=users[1].id, book_id=original.id, status="read",
+            reading_page=11, reading_total=12,
+        ),
+    ])
+    original.series_index = 9
+    db.commit()
+
+    path = scanned / "Comics" / "Spy Family" / original.filename
+    path.unlink()
+    replacement = path.with_name("Spy Family - Capítulo 001.cbz")
+    factories.make_cbz(replacement, pages=12)
+    assert scan_manager.run().added == 1
+    db.expire_all()
+    imported = db.scalar(select(Book).where(Book.filename == replacement.name))
+    assert imported.id != original.id
+    db.add(UserBookState(
+        user_id=users[1].id, book_id=imported.id, status="reading",
+        reading_page=3, reading_total=12,
+    ))
+    original.series_index = 1
+    db.commit()
+
+    status = scan_manager.run()
+
+    assert (status.added, status.removed) == (0, 0)
+    db.expire_all()
+    imported = db.get(Book, imported.id)
+    restored = db.get(UserBookState, (users[0].id, imported.id))
+    assert imported.added_at == old_added_at
+    assert restored.status == "read"
+    assert restored.is_favorite is True
+    assert (restored.reading_page, restored.reading_total) == (8, 12)
+    assert restored.bookmarks == [1.0, 5.5]
+    current = db.get(UserBookState, (users[1].id, imported.id))
+    assert (current.status, current.reading_page) == ("reading", 3)
+
+    replacement.unlink()
+    renamed = replacement.with_name("Spy Family - Chapter 0001.cbz")
+    factories.make_cbz(renamed, pages=10)
+    status = scan_manager.run()
+    assert (status.added, status.removed) == (0, 0)
+    db.expire_all()
+    renamed_book = db.get(Book, imported.id)
+    assert renamed_book.relative_path == "Spy Family/Spy Family - Chapter 0001.cbz"
+    assert db.get(UserBookState, (users[0].id, imported.id)).status == "read"
 
 
 def test_removed_files_are_flagged_and_restored(scanned, db):

@@ -5,7 +5,7 @@ from math import ceil
 
 from fastapi import HTTPException, status
 from sqlalchemy import Select, and_, case, distinct, exists, func, or_, select
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 
 from app import formats
 from app.models import (
@@ -13,6 +13,7 @@ from app.models import (
     Book,
     Collection,
     Library,
+    LibrarySource,
     Shelf,
     ShelfExternalItem,
     Tag,
@@ -29,6 +30,13 @@ from app.models import (
 from app.services.text import name_key, normalize, sort_key
 
 BOOK_OPTIONS = (selectinload(Book.authors), joinedload(Book.collection), joinedload(Book.library))
+READER_OPTIONS = (
+    load_only(
+        Book.library_id, Book.source_id, Book.collection_id, Book.version_language,
+        Book.relative_path, Book.format, Book.file_size, Book.file_mtime,
+    ),
+    joinedload(Book.source).load_only(LibrarySource.url, LibrarySource.username, LibrarySource.password_encrypted),
+)
 MAX_TERMS = 8
 ONESHOT_COLLECTION_PREFIX = "_oneshots/"
 
@@ -294,6 +302,27 @@ def book_select(
 
 def series_order() -> list:
     return [Book.series_index.is_(None), Book.series_index, Book.sort_title, Book.id]
+
+
+def series_filter(book: Book):
+    return and_(
+        Book.library_id == book.library_id,
+        Book.collection_id == book.collection_id,
+        Book.version_language == book.version_language,
+        Book.missing.is_(False),
+    )
+
+
+def next_in_series(db: Session, book: Book) -> Book | None:
+    siblings = select(
+        Book.id, func.lead(Book.id).over(order_by=series_order()).label("next_id"),
+    ).where(series_filter(book)).subquery()
+    return db.scalar(
+        select(Book)
+        .join(siblings, siblings.c.next_id == Book.id)
+        .where(siblings.c.id == book.id)
+        .options(*READER_OPTIONS)
+    )
 
 
 def sort_books(statement: Select, sort: str, order: str) -> Select:

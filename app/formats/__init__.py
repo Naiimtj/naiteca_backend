@@ -49,6 +49,9 @@ FORMATS: dict[str, FormatInfo] = {
 }
 
 
+COMIC_FORMATS = frozenset(fmt for fmt, info in FORMATS.items() if info.reader is comic)
+
+
 def preview_kind(fmt: str) -> str | None:
     info = FORMATS.get(fmt)
     if info is None or info.preview is None:

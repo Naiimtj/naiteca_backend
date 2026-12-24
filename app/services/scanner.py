@@ -52,6 +52,7 @@ from app.models import (
     Library,
     LibrarySource,
     Tag,
+    UserBookState,
     book_authors,
     book_tags,
     utcnow,
@@ -528,6 +529,7 @@ class LibraryScanner:
                 book.missing = True
                 self.status.removed += 1
                 previews.purge(book.id)
+        self._restore_existing_replacements(library, books, present)
         refresh_counts(self.db, library)
         if files.source:
             files.source.dir_mtimes = dir_mtimes
@@ -686,18 +688,48 @@ class LibraryScanner:
         with files.file(relative, stat) as full:
             is_new = book is None
             digest = content_hash(full, stat.st_size)
+            try:
+                meta = formats.read_metadata(full, _extension(name))
+            except (FormatError, OSError) as exc:
+                logger.warning("Metadata unavailable for %s: %s", relative, exc)
+                meta = BookMetadata()
+            series_index, series_index_end = self._series_range(
+                library, collection, name, meta,
+            )
             if book is None:
-                book = next(
-                    (
-                        candidate for key, candidate in books.items()
-                        if key not in present and candidate.content_hash == digest
-                        and candidate.file_size == stat.st_size
-                    ),
-                    None,
-                )
+                content_candidates = [
+                    candidate for key, candidate in books.items()
+                    if key not in present and candidate.content_hash == digest
+                    and candidate.file_size == stat.st_size
+                ]
+                active_candidates = [candidate for candidate in content_candidates if not candidate.missing]
+                book = next(iter(active_candidates or content_candidates), None)
+                if book is None and collection_id is not None and series_index is not None:
+                    candidates = []
+                    for key, candidate in books.items():
+                        if (
+                            key in present
+                            or candidate.collection_id != collection_id
+                            or candidate.version_language != edition_language
+                            or candidate.format != _extension(name)
+                        ):
+                            continue
+                        candidate_range = (candidate.series_index, candidate.series_index_end)
+                        if candidate.series_index is None:
+                            candidate_range = self._filename_series_range(
+                                library, collection is not None, candidate.filename,
+                            )
+                        if candidate_range == (series_index, series_index_end):
+                            candidates.append(candidate)
+                    active_candidates = [candidate for candidate in candidates if not candidate.missing]
+                    preferred = active_candidates or candidates
+                    if len(preferred) == 1:
+                        book = preferred[0]
                 if book is not None:
                     books.pop(book.path_hash, None)
                     is_new = False
+                    if book.content_hash != digest:
+                        previews.purge(book.id)
                 else:
                     book = Book(library_id=library.id, source_id=files.source_id, title=name, sort_title="", search_text="")
                     self.db.add(book)
@@ -717,12 +749,6 @@ class LibraryScanner:
             book.missing = False
             book.scanned_at = utcnow()
             self.db.flush()
-
-            try:
-                meta = formats.read_metadata(full, book.format)
-            except (FormatError, OSError) as exc:
-                logger.warning("Metadata unavailable for %s: %s", relative, exc)
-                meta = BookMetadata()
             if not book.metadata_locked:
                 authors, tags = self._apply_metadata(book, meta, library, collection, name)
                 self._link(book, authors, tags)
@@ -741,23 +767,100 @@ class LibraryScanner:
                 return f"{directory}/{sibling}" if directory else sibling
         return None
 
+    @staticmethod
+    def _filename_series_range(
+        library: Library, in_collection: bool, name: str,
+    ) -> tuple[float | None, float | None]:
+        stem = _nfc(name.rsplit(".", 1)[0])
+        if library.kind == "comics":
+            return parse_series_range(stem, allow_trailing=True)
+        return parse_series_range(stem) if in_collection else (None, None)
+
+    def _series_range(
+        self, library: Library, collection: Collection | None, name: str, meta: BookMetadata,
+    ) -> tuple[float | None, float | None]:
+        index, index_end = self._filename_series_range(
+            library, collection is not None, name,
+        )
+        if meta.series_index is not None and meta.series_index != index:
+            return meta.series_index, None
+        return index, index_end
+
+    def _restore_existing_replacements(
+        self, library: Library, books: dict[str, Book], present: set[str],
+    ) -> None:
+        groups: dict[tuple[int, str, str, float, float | None], list[Book]] = {}
+        for book in books.values():
+            if book.collection_id is None:
+                continue
+            series_range = (book.series_index, book.series_index_end)
+            if book.series_index is None:
+                series_range = self._filename_series_range(
+                    library, True, book.filename,
+                )
+            series_index, series_index_end = series_range
+            if series_index is None:
+                continue
+            key = (
+                book.collection_id, book.version_language, book.format,
+                series_index, series_index_end,
+            )
+            groups.setdefault(key, []).append(book)
+
+        for group in groups.values():
+            active = [
+                book for book in group
+                if not book.missing and book.path_hash in present
+            ]
+            missing = [
+                book for book in group
+                if book.missing and book.path_hash not in present
+            ]
+            if len(active) != 1 or len(missing) != 1:
+                continue
+            current, previous = active[0], missing[0]
+            if previous.added_at < current.added_at:
+                current.added_at = previous.added_at
+            existing_users = set(self.db.scalars(
+                select(UserBookState.user_id).where(UserBookState.book_id == current.id)
+            ))
+            states = self.db.scalars(
+                select(UserBookState).where(UserBookState.book_id == previous.id)
+            )
+            for state in states:
+                if state.user_id in existing_users:
+                    continue
+                self.db.add(UserBookState(
+                    user_id=state.user_id,
+                    book_id=current.id,
+                    status=state.status,
+                    is_favorite=state.is_favorite,
+                    hidden_from_reading=state.hidden_from_reading,
+                    reading_page=state.reading_page,
+                    reading_total=state.reading_total,
+                    bookmarks=list(state.bookmarks) if state.bookmarks is not None else None,
+                    reading_mode=state.reading_mode,
+                    reader_font_family=state.reader_font_family,
+                    downloaded_at=state.downloaded_at,
+                    read_at=state.read_at,
+                    started_at=state.started_at,
+                    updated_at=state.updated_at,
+                ))
+
     def _apply_metadata(
         self, book: Book, meta: BookMetadata, library: Library,
         collection: Collection | None, name: str,
     ) -> tuple[list[str], list[str]]:
         stem = _nfc(name.rsplit(".", 1)[0])
         subtitle = publisher = year = None
+        index, index_end = self._series_range(library, collection, name, meta)
         if library.kind == "comics":
             parsed = parse_comic_filename(stem)
             fallback_title, fallback_authors = parsed["title"], parsed["authors"]
             subtitle, publisher, year = parsed["subtitle"], parsed["publisher"], parsed["year"]
-            index, index_end = parse_series_range(stem, allow_trailing=True)
         else:
             fallback_title, author = split_title_author(stem)
             fallback_authors = [author] if author else []
-            index, index_end = parse_series_range(stem) if collection else (None, None)
-        if meta.series_index is not None and meta.series_index != index:
-            index, index_end = meta.series_index, None
 
         authors = meta.authors or fallback_authors
         if not authors and collection:

@@ -10,12 +10,17 @@ import os
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from app import formats
 from app.config import get_settings
+from app.db import SessionLocal
 from app.formats.base import FormatError
 from app.models import Book
+from app.services import catalog
 from app.services.covers import decode_image, resized, save_atomic
 from app.services.paths import book_file
 
@@ -23,6 +28,8 @@ logger = logging.getLogger("naiteca.previews")
 
 PAGE_WIDTH = 1200
 ASSET_WIDTH = 1100
+CHAPTER_START_PAGES = 6
+PAGE_LOOKAHEAD = 3
 READ_CACHE_VERSION = "read-6"
 FONT_TYPES = {
     "woff2": "font/woff2",
@@ -31,18 +38,89 @@ FONT_TYPES = {
     "otf": "font/otf",
 }
 
-_locks: dict[int, threading.Lock] = {}
+_locks: WeakValueDictionary[tuple[int, int], threading.Lock] = WeakValueDictionary()
 _locks_guard = threading.Lock()
+_comic_renders = threading.BoundedSemaphore(2)
+_prefetch_render = threading.Lock()
 _last_cleanup = 0.0
+_PREFETCH_WORKERS = 2
+_prefetch_pool = ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS, thread_name_prefix="reader-prefetch")
+_prefetching: dict[tuple[Path, bool], range | None] = {}
 
 
 class PreviewUnavailable(Exception):
     pass
 
 
-def _lock_for(book_id: int) -> threading.Lock:
+def _lock_for(book_id: int, number: int = 0) -> threading.Lock:
     with _locks_guard:
-        return _locks.setdefault(book_id, threading.Lock())
+        return _locks.setdefault((book_id, number), threading.Lock())
+
+
+def prefetch_next_chapter(book: Book) -> None:
+    if not book.read_only or book.collection_id is None or book.format not in formats.COMIC_FORMATS:
+        return
+    _schedule_prefetch(book, None)
+
+
+def _schedule_prefetch(book: Book, pages: range | None) -> None:
+    key = (_directory(book), pages is None)
+    with _locks_guard:
+        if key in _prefetching:
+            pending = _prefetching[key]
+            if pages is not None and pending is not None and pages.stop > pending.stop:
+                _prefetching[key] = pages
+            return
+        limit = 2 * _PREFETCH_WORKERS if pages is None else _PREFETCH_WORKERS
+        if len(_prefetching) >= limit:
+            return
+        _prefetching[key] = pages
+    try:
+        _prefetch_pool.submit(_prefetch, book, key)
+    except RuntimeError:
+        with _locks_guard:
+            _prefetching.pop(key, None)
+
+
+def _prefetch(book: Book, key: tuple[Path, bool]) -> None:
+    _, next_chapter = key
+    try:
+        target = book
+        if next_chapter:
+            with SessionLocal() as db:
+                following = catalog.next_in_series(db, book)
+            if following is None or not following.read_only or following.format not in formats.COMIC_FORMATS:
+                return
+            target = following
+        if target.file_size > get_settings().nas_cache_max_mb * 1024 * 1024:
+            return
+        archive = None
+        if next_chapter:
+            total = get_manifest(target)["page_count"]
+            if all(_page_path(target, number).is_file() for number in range(1, total + 1)):
+                return
+            archive = _nas_comic_file(target)
+            with _locks_guard:
+                _prefetching[key] = range(1, min(CHAPTER_START_PAGES, total) + 1)
+        while True:
+            with _locks_guard:
+                pages = _prefetching[key]
+                if not pages:
+                    return
+                _prefetching[key] = pages[1:]
+            if _page_path(target, pages[0]).is_file():
+                continue
+            if archive is None:
+                archive = _nas_comic_file(target)
+            with _prefetch_render:
+                _render_page(target, pages[0], archive)
+    except (PreviewUnavailable, OSError):
+        logger.debug("Reader prefetch unavailable for book %s", book.id)
+    except Exception:
+        logger.exception("Reader prefetch failed for book %s", book.id)
+    finally:
+        with _locks_guard:
+            _prefetching.pop(key, None)
 
 
 def fingerprint(book: Book) -> str:
@@ -166,25 +244,42 @@ def page_image(book: Book, number: int) -> Path:
     manifest = get_manifest(book)
     if manifest["kind"] != "images" or not 1 <= number <= manifest["page_count"]:
         raise PreviewUnavailable()
-    directory = _directory(book)
-    target = directory / f"page-{number:02d}.jpg"
-    if target.exists():
-        return target
+    target = _render_page(book, number)
+    if book.read_only and book.format in formats.COMIC_FORMATS and number < manifest["page_count"]:
+        end = min(number + PAGE_LOOKAHEAD, manifest["page_count"])
+        _schedule_prefetch(book, range(number + 1, end + 1))
+    return target
+
+
+def _page_path(book: Book, number: int) -> Path:
+    return _directory(book) / f"page-{number:02d}.jpg"
+
+
+def _nas_comic_file(book: Book) -> Path:
     with _lock_for(book.id):
-        if not target.exists():
-            try:
-                images = formats.render_pages(book_file(book), book.format, [number - 1], PAGE_WIDTH)
-            except (FormatError, OSError) as exc:
-                logger.warning("Page render failed for book %s: %s", book.id, exc)
-                raise PreviewUnavailable() from exc
-            for index, image in images.items():
-                page = resized(image.convert("RGB"), PAGE_WIDTH)
-                save_atomic(
-                    page, directory / f"page-{index + 1:02d}.jpg", "JPEG",
-                    quality=82, progressive=True, optimize=True,
-                )
-    if not target.exists():
-        raise PreviewUnavailable()
+        return book_file(book)
+
+
+def _render_page(book: Book, number: int, path: Path | None = None) -> Path:
+    target = _page_path(book, number)
+    if target.is_file():
+        return target
+    comic = book.format in formats.COMIC_FORMATS
+    with _lock_for(book.id, number if comic else 0):
+        if target.is_file():
+            return target
+        try:
+            if path is None:
+                path = _nas_comic_file(book) if comic and book.read_only else book_file(book)
+            with _comic_renders if comic else nullcontext():
+                image = formats.render_pages(path, book.format, [number - 1], PAGE_WIDTH).get(number - 1)
+                if image is None:
+                    raise PreviewUnavailable()
+                page = resized(image if image.mode == "RGB" else image.convert("RGB"), PAGE_WIDTH)
+                save_atomic(page, target, "JPEG", quality=82, progressive=True, optimize=True)
+        except (FormatError, OSError) as exc:
+            logger.warning("Page render failed for book %s: %s", book.id, exc)
+            raise PreviewUnavailable() from exc
     return target
 
 

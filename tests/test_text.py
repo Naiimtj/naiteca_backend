@@ -46,10 +46,13 @@ def test_comic_filenames_extract_authors_publisher_year_and_issues():
 def test_series_index_parsing():
     assert parse_series_range("Spy Family - Tomo 01 (#001-005)") == (1, None)
     assert parse_series_range("Naruto Vol. 12") == (12, None)
+    assert parse_series_range("Spy Family - Capítulo 001") == (1, None)
+    assert parse_series_range("Spy Family - Chapter 1") == (1, None)
     assert parse_series_range("03 - El prisionero") == (3, None)
     assert parse_series_range("1984 - George Orwell") == (None, None)
     assert parse_series_range("Fahrenheit 451") == (None, None)
     assert parse_series_range("One Piece 105", allow_trailing=True) == (105, None)
+    assert parse_series_range("001", allow_trailing=True) == (1, None)
 
 
 def test_series_ranges_and_specials():

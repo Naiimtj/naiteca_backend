@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy import Select, select, update
+from sqlalchemy.orm import contains_eager
 
 from app import formats
 from app.deps import AdminUser, CurrentUser, DbSession
@@ -150,11 +151,7 @@ def book_detail(book_id: int, user: CurrentUser, db: DbSession) -> dict:
     if book.collection_id is not None:
         siblings = db.execute(
             select(Book.id, Book.title, Book.series_index, Book.series_index_end)
-            .where(
-                Book.collection_id == book.collection_id,
-                Book.version_language == book.version_language,
-                Book.missing.is_(False),
-            )
+            .where(catalog.series_filter(book))
             .order_by(*catalog.series_order())
         ).all()
         ids = [row.id for row in siblings]
@@ -206,19 +203,22 @@ def book_detail(book_id: int, user: CurrentUser, db: DbSession) -> dict:
     }
 
 
-def _visible_book(db: DbSession, user: CurrentUser, book_id: int) -> Book:
-    book = db.scalar(
+def _visible_book(db: DbSession, user: CurrentUser, book_id: int, *, for_reader: bool = False) -> Book:
+    statement = (
         select(Book)
         .join(Library, Library.id == Book.library_id)
         .where(Book.id == book_id, Book.missing.is_(False), catalog.visible(user))
     )
+    if for_reader:
+        statement = statement.options(*catalog.READER_OPTIONS, contains_eager(Book.library).load_only(Library.folder))
+    book = db.scalar(statement)
     if book is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Libro no encontrado.")
     return book
 
 
 def _preview_book(db: DbSession, user: CurrentUser, book_id: int) -> Book:
-    book = _visible_book(db, user, book_id)
+    book = _visible_book(db, user, book_id, for_reader=True)
     library = book.library
     source = book.source
     db.expunge(book)
@@ -328,6 +328,8 @@ def read_manifest(book_id: int, user: CurrentUser, db: DbSession) -> dict:
         manifest = previews.get_manifest(book)
     except previews.PreviewUnavailable as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Lectura no disponible.") from exc
+    if manifest["kind"] == "images":
+        previews.prefetch_next_chapter(book)
     return {**manifest, "book_id": book.id, "version": previews.fingerprint(book)}
 
 

@@ -116,6 +116,31 @@ def test_comic_page_render_does_not_hold_database_connection(scanned, reader, mo
     assert requested == [[15]]
 
 
+def test_concurrent_comic_pages_render_in_parallel_and_only_once(scanned, reader, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app import formats
+
+    book = _book(reader, "Spy Family - Tomo 01")
+    url = f"/books/{book['id']}/read/pages"
+    both_rendering = threading.Barrier(2, timeout=3)
+    render_pages = formats.render_pages
+    rendered = []
+
+    def track_render(path, fmt, indices, width):
+        rendered.extend(indices)
+        both_rendering.wait()
+        return render_pages(path, fmt, indices, width)
+
+    monkeypatch.setattr(formats, "render_pages", track_render)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        responses = list(pool.map(reader.get, [f"{url}/1", f"{url}/2", f"{url}/1"]))
+    assert [response.status_code for response in responses] == [200, 200, 200]
+    assert sorted(rendered) == [0, 1]
+    assert responses[0].content == responses[2].content != responses[1].content
+
+
 def test_file_response_does_not_hold_database_connection(scanned, reader, monkeypatch):
     from fastapi.responses import FileResponse
 

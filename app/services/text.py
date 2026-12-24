@@ -8,7 +8,8 @@ _WHITESPACE = re.compile(r"\s+")
 _PARENTHESES = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 # A dash glued to the digits joins a range ("01-10"); a spaced one separates the title.
 _SERIES_INDEX = re.compile(
-    r"(?:\b(?:tomo|tome|vol(?:umen|ume)?|libro|book|n[ºo°]|parte|part|issue|t)\.?\s*|#)"
+    r"(?:\b(?:tomo|tome|vol(?:umen|ume)?|libro|book|n[ºo°]|parte|part|issue|t|"
+    r"cap(?:[íi]tulo)?|chap(?:ter)?|episodio|episode|ep)\.?\s*|#)"
     r"(\d{1,4}(?:[.,]\d+)?)(?:[-–](\d{1,4}(?:[.,]\d+)?))?",
     re.IGNORECASE,
 )

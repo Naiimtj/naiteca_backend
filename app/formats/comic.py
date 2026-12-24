@@ -20,6 +20,7 @@ from app.services.text import (
 )
 
 _COMICINFO_MAX = 1024 * 1024
+_IMAGE_HEADER_INITIAL = 4096
 _IMAGE_HEADER_MAX = 256 * 1024
 
 
@@ -32,6 +33,10 @@ def _is_page(name: str) -> bool:
 def _entry_name(entry: libarchive.ArchiveEntry) -> str:
     name = entry.pathname
     return name.decode("cp1252", "replace") if isinstance(name, bytes) else name or ""
+
+
+def _zip_pages(archive: zipfile.ZipFile) -> list[str]:
+    return sorted(filter(_is_page, archive.namelist()), key=natural_key)
 
 
 def _scan(path: Path) -> tuple[list[str], bytes | None]:
@@ -142,21 +147,26 @@ def _dimensions(data: bytes) -> tuple[int, int] | None:
         return None
 
 
+def _zip_dimensions(archive: zipfile.ZipFile, name: str) -> list[int] | None:
+    try:
+        with archive.open(name) as member:
+            header = member.read(_IMAGE_HEADER_INITIAL)
+            size = _dimensions(header)
+            if size is None and len(header) == _IMAGE_HEADER_INITIAL:
+                size = _dimensions(header + member.read(_IMAGE_HEADER_MAX - len(header)))
+    except (KeyError, OSError, RuntimeError):
+        return None
+    return list(size) if size else None
+
+
 def page_dimensions(path: Path) -> list[list[int] | None]:
-    pages, _ = _scan(path)
-    positions = {name: index for index, name in enumerate(pages)}
-    dimensions: list[list[int] | None] = [None] * len(pages)
     try:
         if zipfile.is_zipfile(path):
             with zipfile.ZipFile(path) as archive:
-                for name, index in positions.items():
-                    try:
-                        with archive.open(name) as member:
-                            size = _dimensions(member.read(_IMAGE_HEADER_MAX))
-                    except (KeyError, OSError, RuntimeError):
-                        continue
-                    dimensions[index] = list(size) if size else None
-            return dimensions
+                return [_zip_dimensions(archive, name) for name in _zip_pages(archive)]
+        pages, _ = _scan(path)
+        positions = {name: index for index, name in enumerate(pages)}
+        dimensions: list[list[int] | None] = [None] * len(pages)
         with libarchive.file_reader(str(path)) as archive:
             for entry in archive:
                 if not entry.isfile:
@@ -225,16 +235,30 @@ def iter_page_members(path: Path) -> Iterator[tuple[int, str, bytes]]:
         raise FormatError(str(exc)) from exc
 
 
-def render_pages(path: Path, indices: list[int], width: int) -> dict[int, Image.Image]:
+def _page_data(path: Path, indices: list[int]) -> dict[int, bytes]:
+    if zipfile.is_zipfile(path):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                pages = _zip_pages(archive)
+                return {
+                    index: archive.read(pages[index]) for index in indices
+                    if 0 <= index < len(pages) and archive.getinfo(pages[index]).file_size <= MAX_MEMBER_BYTES
+                }
+        except (zipfile.BadZipFile, KeyError, OSError, RuntimeError) as exc:
+            raise FormatError(str(exc)) from exc
     pages, _ = _scan(path)
     wanted = {index: pages[index] for index in indices if 0 <= index < len(pages)}
     data = _read(path, set(wanted.values()))
+    return {index: data[name] for index, name in wanted.items() if name in data}
+
+
+def render_pages(path: Path, indices: list[int], width: int) -> dict[int, Image.Image]:
     images: dict[int, Image.Image] = {}
-    for index, name in wanted.items():
-        if name not in data:
-            continue
+    for index, data in _page_data(path, indices).items():
         try:
-            image = Image.open(io.BytesIO(data[name]))
+            image = Image.open(io.BytesIO(data))
+            if image.format == "JPEG" and width > 0:
+                image.draft("RGB", (width, 1))
             image.load()
             images[index] = image
         except (OSError, Image.DecompressionBombError):

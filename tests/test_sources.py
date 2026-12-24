@@ -2,6 +2,8 @@ import hashlib
 import io
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +18,8 @@ from sqlalchemy.orm import Session
 from app import cli, db as database
 from app.config import get_settings
 from app.models import Book, Collection, Library, LibrarySource, UserBookState, UserCollectionState, utcnow
-from app.services import covers, nas
+from app.services import covers, nas, previews
+from app.services.paths import book_file
 from app.services.scanner import scan_manager
 from tests import factories
 
@@ -316,6 +319,114 @@ def test_remote_scan_reuses_catalog_and_reader_without_copying_the_library(scann
     assert admin.delete(f"/books/{book.id}").status_code == 409
     assert remote_file.exists()
     assert db.get(Book, book.id) is not None
+
+
+@contextmanager
+def reader_workers(monkeypatch):
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(previews, "_prefetch_pool", pool)
+        yield
+
+
+def test_reader_prepares_next_nas_chapter_before_it_is_requested(fake_nas, db, reader, monkeypatch):
+    for number in range(1, 6):
+        factories.make_cbz(fake_nas / "Saga" / f"Saga - Tomo {number:02d}.cbz", pages=10)
+    library = remote_library(db)
+    assert scan_manager.run(library.id).errors == []
+    first, other, missing, second, later = db.scalars(
+        select(Book).where(Book.library_id == library.id).order_by(Book.relative_path)
+    )
+    other.version_language = "en"
+    missing.missing = True
+    db.commit()
+    started = threading.Event()
+    release = threading.Event()
+    transfers = []
+    open_file = nas.smbclient.open_file
+
+    def track_transfer(remote, **kwargs):
+        transfers.append(remote.split("\\")[-1])
+        if transfers[-1] == second.filename:
+            started.set()
+            assert release.wait(timeout=3)
+        return open_file(remote, **kwargs)
+
+    monkeypatch.setattr(nas.smbclient, "open_file", track_transfer)
+    with reader_workers(monkeypatch):
+        try:
+            manifest = reader.get(f"/books/{first.id}/read").json()
+            assert manifest["page_dimensions"] == [[400, 620]] * 10
+            assert started.wait(timeout=2)
+            assert reader.get(f"/books/{first.id}/read").status_code == 200
+            assert reader.get(f"/books/{first.id}/read/pages/1").status_code == 200
+        finally:
+            release.set()
+
+    assert transfers == [first.filename, second.filename]
+    assert not previews._directory(later).exists()
+    assert len(list(previews._directory(first).glob("page-*.jpg"))) == 4
+    assert len(list(previews._directory(second).glob("page-*.jpg"))) == 6
+    (fake_nas / second.relative_path).unlink()
+    with reader_workers(monkeypatch):
+        assert reader.get(f"/books/{second.id}/read/pages/6").status_code == 200
+    assert len(list(previews._directory(second).glob("page-*.jpg"))) == 9
+    assert transfers == [first.filename, second.filename]
+
+
+def test_nas_prefetch_retries_an_evicted_archive_only_if_pages_are_missing(fake_nas, db, reader, monkeypatch):
+    for number in (1, 2):
+        factories.make_cbz(fake_nas / "Saga" / f"{number:02d}.cbz", pages=7)
+    library = remote_library(db)
+    assert scan_manager.run(library.id).errors == []
+    first, second = db.scalars(select(Book).where(Book.library_id == library.id).order_by(Book.relative_path))
+
+    def open_first():
+        with reader_workers(monkeypatch):
+            assert reader.get(f"/books/{first.id}/read").status_code == 200
+
+    open_first()
+    archive = book_file(second)
+    archive.unlink()
+    remote = fake_nas / second.relative_path
+    offline = remote.rename(remote.with_suffix(".offline"))
+    open_first()
+    assert not archive.exists()
+    offline.rename(remote)
+    open_first()
+    assert archive.is_file()
+    assert reader.get(f"/books/{second.id}/read/pages/7").status_code == 200
+    archive.unlink()
+    open_first()
+    assert not archive.exists()
+
+
+def test_nas_lookahead_follows_a_fast_scroll_without_blocking_requested_pages(fake_nas, db, reader, monkeypatch):
+    factories.make_cbz(fake_nas / "Saga" / "01.cbz", pages=12)
+    library = remote_library(db)
+    assert scan_manager.run(library.id).errors == []
+    book = db.scalar(select(Book).where(Book.library_id == library.id))
+    url = f"/books/{book.id}/read/pages"
+    started = threading.Event()
+    release = threading.Event()
+    render = previews.formats.render_pages
+
+    def slow_second_page(path, fmt, indices, width):
+        if indices == [1]:
+            started.set()
+            assert release.wait(timeout=3)
+        return render(path, fmt, indices, width)
+
+    monkeypatch.setattr(previews.formats, "render_pages", slow_second_page)
+    with reader_workers(monkeypatch):
+        try:
+            assert reader.get(f"{url}/1").status_code == 200
+            assert started.wait(timeout=2)
+            assert reader.get(f"{url}/6").status_code == 200
+        finally:
+            release.set()
+
+    cached = {file.name for file in previews._directory(book).glob("page-*.jpg")}
+    assert cached == {f"page-{number:02d}.jpg" for number in (1, 2, 6, 7, 8, 9)}
 
 
 def test_unlocking_remote_book_invalidates_only_its_source_cache(fake_nas, db, admin, monkeypatch):

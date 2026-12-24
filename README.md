@@ -137,3 +137,16 @@ los restantes desde la imagen subida en MySQL o la carpeta de la colección (loc
 NAS). Si no encuentra una imagen válida, lo indica sin borrar la referencia. No
 escanea libros ni genera páginas del lector. Para diagnosticar una página de lectura
 hace falta el estado de `/api/books/{id}/read/pages/1`, no el del póster.
+
+## Lectura de cómics del NAS
+
+Al abrir `/api/books/{id}/read` para un cómic del NAS, la API intenta preparar en
+segundo plano el siguiente capítulo de la misma colección e idioma si también está
+en el NAS. Por eso pueden aparecer lecturas SMB de ese archivo antes de cambiar de
+capítulo. Se preparan hasta seis páginas iniciales y, durante la lectura, hasta
+tres por delante de la solicitada. La precarga no modifica el progreso de lectura.
+
+`NAS_CACHE_MAX_MB` controla la caché de originales y `PREVIEW_CACHE_MAX_MB` la de
+páginas. Si ya están todas las páginas, la precarga no descarga el original. Una
+apertura directa sin caché o un cambio de capítulo antes de terminar la transferencia
+todavía puede tener que esperar al NAS.

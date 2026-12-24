@@ -259,6 +259,34 @@ def test_cbz_pages_are_naturally_sorted_and_ignore_junk(tmp_path):
     assert pages[0].size == (400, 620)
 
 
+def test_cbz_dimensions_only_extend_reads_for_long_headers(tmp_path, monkeypatch):
+    import io
+    import zipfile
+
+    from PIL import Image
+
+    path = tmp_path / "vertical.cbz"
+    tall = factories.image_bytes(size=(600, 4200))
+    long_header = io.BytesIO()
+    Image.new("RGB", (800, 1600)).save(long_header, "JPEG", comment=b"a" * 8192)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("10.jpg", long_header.getvalue())
+        archive.writestr("2.jpg", tall)
+        archive.writestr("__MACOSX/._1.jpg", b"junk")
+    reads = []
+    read = zipfile.ZipExtFile.read
+
+    def track_read(member, size=-1):
+        data = read(member, size)
+        if member.name == "2.jpg":
+            reads.append(len(data))
+        return data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", track_read)
+    assert formats.page_dimensions(path, "cbz") == [[600, 4200], [800, 1600]]
+    assert 0 < sum(reads) < len(tall)
+
+
 def test_zip_disguised_as_cbr_is_supported(tmp_path):
     path = factories.make_cbz(tmp_path / "comic.cbr", pages=3)
     assert formats.page_count(path, "cbr") == 3
