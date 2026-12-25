@@ -578,6 +578,34 @@ def test_admin_can_check_save_reconnect_and_remove_a_nas_source(fake_nas, admin,
     assert admin.get("/admin/library-sources").json() == []
 
 
+def test_readding_deleted_nas_library_reuses_its_catalog_and_reader_state(
+    fake_nas, admin, reader, db, monkeypatch,
+):
+    monkeypatch.setattr(scan_manager, "start", lambda *args, **kwargs: True)
+    factories.make_epub(fake_nas / "Saga" / "01.epub", "Remoto", ["Autora"])
+    payload = {"name": "NAS", "url": "smb://nas/Libros", "username": "reader"}
+    created = admin.post("/admin/library-sources", json=payload)
+    assert created.status_code == 201, created.text
+    source = created.json()
+    assert scan_manager.run(source["library_id"]).added == 1
+    book = db.scalar(select(Book).where(Book.library_id == source["library_id"]))
+    assert reader.put(f"/books/{book.id}/state", json={
+        "status": "read", "is_favorite": True, "bookmarks": [0.5],
+    }).status_code == 200
+
+    assert admin.delete(f"/admin/libraries/{source['library_id']}").status_code == 204
+    recreated = admin.post("/admin/library-sources", json=payload)
+
+    assert recreated.status_code == 201, recreated.text
+    assert recreated.json()["library_id"] == source["library_id"]
+    assert scan_manager.run(source["library_id"]).added == 0
+    db.expire_all()
+    restored = reader.get(f"/books/{book.id}").json()
+    assert restored["state"]["status"] == "read"
+    assert restored["state"]["is_favorite"] is True
+    assert restored["state"]["bookmarks"] == [0.5]
+
+
 def test_nas_source_validation_does_not_save_invalid_or_unreachable_folders(admin, fake_nas, db, monkeypatch):
     payload = {"name": "NAS", "url": "https://nas/Libros", "username": "reader", "password": "secret"}
     assert admin.post("/admin/library-sources", json=payload).status_code == 422

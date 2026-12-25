@@ -155,6 +155,7 @@ class Library(Base):
     is_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     available: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
     poster_file: Mapped[str | None] = mapped_column(String(512))
     poster_source_id: Mapped[int | None] = mapped_column(ForeignKey(
         "library_sources.id", ondelete="SET NULL", name="fk_library_poster_source", use_alter=True,

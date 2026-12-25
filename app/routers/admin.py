@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app import formats
 from app.deps import AdminUser, DbSession
-from app.models import Author, Book, BookCover, Collection, CollectionPoster, Library, LibrarySource, User, UserCollectionState
+from app.models import Author, Book, BookCover, Collection, CollectionPoster, Library, LibrarySource, User, UserCollectionState, user_libraries, utcnow
 from app.routers.common import read_image
 from app.routers.libraries import library_out, oneshot_counts
 from app.routers.me import ensure_unique_email
@@ -66,7 +66,9 @@ def _other_admins(db, user_id: int) -> int:
 def _set_library_access(db, user: User, restrict: bool, library_ids: list[int] | None) -> None:
     if library_ids is not None:
         wanted = set(library_ids)
-        libraries = list(db.scalars(select(Library).where(Library.id.in_(wanted)))) if wanted else []
+        libraries = list(db.scalars(select(Library).where(
+            Library.id.in_(wanted), Library.deleted_at.is_(None),
+        ))) if wanted else []
         if len(libraries) != len(wanted):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Alguna de las bibliotecas elegidas no existe.")
         user.allowed_libraries = libraries
@@ -263,9 +265,15 @@ def _save_source(db, payload: LibrarySourceSave, source: LibrarySource | None = 
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Indica un nombre para la biblioteca nueva.")
     checked = _check_source(payload, source)
     source_key = hashlib.sha256(checked["url"].encode()).hexdigest()
-    duplicate = db.scalar(select(LibrarySource.id).where(LibrarySource.url_hash == source_key))
-    if duplicate is not None and (source is None or duplicate != source.id):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Esta carpeta del NAS ya está añadida.")
+    duplicate = db.scalar(select(LibrarySource).where(LibrarySource.url_hash == source_key))
+    if duplicate is not None:
+        if (
+            source is None and payload.library_id is None
+            and duplicate.library.deleted_at is not None
+        ):
+            source, library = duplicate, duplicate.library
+        elif source is None or duplicate.id != source.id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Esta carpeta del NAS ya está añadida.")
     try:
         password = _source_password(payload, source)
         encrypted = nas.encrypt_password(password) if password else None
@@ -292,6 +300,7 @@ def _save_source(db, payload: LibrarySourceSave, source: LibrarySource | None = 
     source.error = None
     source.available = True
     library.available = True
+    library.deleted_at = None
     purges = _move_source(db, source, library) if source.id is not None and source.library_id != library.id else []
     try:
         db.commit()
@@ -309,6 +318,7 @@ def list_library_sources(admin: AdminUser, db: DbSession, response: Response) ->
     return [
         _source_out(source) for source in db.scalars(
             select(LibrarySource).join(Library, LibrarySource.library_id == Library.id)
+            .where(Library.deleted_at.is_(None))
             .order_by(Library.sort_order, Library.name, LibrarySource.id)
         )
     ]
@@ -383,14 +393,38 @@ def delete_library_source(source_id: int, admin: AdminUser, db: DbSession) -> Re
 
 @router.get("/libraries", response_model=list[LibraryAdminOut])
 def list_libraries(admin: AdminUser, db: DbSession) -> list[dict]:
-    libraries = list(db.scalars(select(Library).order_by(Library.sort_order, Library.name)))
+    libraries = list(db.scalars(select(Library).where(
+        Library.deleted_at.is_(None),
+    ).order_by(Library.sort_order, Library.name)))
     counts = oneshot_counts(db, admin, [library.id for library in libraries])
     return [library_out(library, counts.get(library.id, 0)) for library in libraries]
 
 
+@router.delete("/libraries/{library_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_library(library_id: int, admin: AdminUser, db: DbSession) -> Response:
+    with scan_manager.paused() as idle:
+        if not idle:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Espera a que termine el escaneo o la operación en curso.")
+        library = db.scalar(select(Library).where(
+            Library.id == library_id, Library.deleted_at.is_(None),
+        ))
+        if library is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Biblioteca no encontrada.")
+        db.execute(delete(user_libraries).where(user_libraries.c.library_id == library.id))
+        db.execute(update(Book).where(Book.library_id == library.id).values(missing=True))
+        db.execute(update(Collection).where(Collection.library_id == library.id).values(missing=True))
+        library.available = False
+        library.deleted_at = utcnow()
+        library.book_count = library.collection_count = 0
+        db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.patch("/libraries/{library_id}", response_model=LibraryAdminOut)
 def update_library(library_id: int, payload: LibraryUpdate, admin: AdminUser, db: DbSession) -> dict:
-    library = db.get(Library, library_id)
+    library = db.scalar(select(Library).where(
+        Library.id == library_id, Library.deleted_at.is_(None),
+    ))
     if library is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Biblioteca no encontrada.")
     changes = payload.model_dump(exclude_unset=True)
@@ -416,11 +450,13 @@ def start_scan(payload: ScanRequest, admin: AdminUser) -> dict:
 # ------------------------------------------------------------------ statistics
 @router.get("/stats", response_model=StatsOut)
 def stats(admin: AdminUser, db: DbSession) -> dict:
-    active = Book.missing.is_(False)
+    active = (Book.missing.is_(False), Library.deleted_at.is_(None))
     per_library = {
         library_id: (count, size or 0)
         for library_id, count, size in db.execute(
-            select(Book.library_id, func.count(), func.sum(Book.file_size)).where(active).group_by(Book.library_id)
+            select(Book.library_id, func.count(), func.sum(Book.file_size))
+            .join(Library, Library.id == Book.library_id)
+            .where(*active).group_by(Book.library_id)
         )
     }
     libraries = [
@@ -432,11 +468,14 @@ def stats(admin: AdminUser, db: DbSession) -> dict:
             "collections": library.collection_count,
             "size_bytes": int(per_library.get(library.id, (0, 0))[1]),
         }
-        for library in db.scalars(select(Library).order_by(Library.sort_order, Library.name))
+        for library in db.scalars(select(Library).where(
+            Library.deleted_at.is_(None),
+        ).order_by(Library.sort_order, Library.name))
     ]
     format_rows = db.execute(
         select(Book.format, func.count(), func.sum(Book.file_size))
-        .where(active).group_by(Book.format).order_by(func.count().desc())
+        .join(Library, Library.id == Book.library_id)
+        .where(*active).group_by(Book.format).order_by(func.count().desc())
     ).all()
     return {
         "libraries": libraries,
@@ -451,11 +490,19 @@ def stats(admin: AdminUser, db: DbSession) -> dict:
         ],
         "totals": {
             "books": sum(item["books"] for item in libraries),
-            "collections": db.scalar(select(func.count()).select_from(Collection).where(Collection.missing.is_(False))) or 0,
+            "collections": db.scalar(
+                select(func.count()).select_from(Collection)
+                .join(Library, Library.id == Collection.library_id)
+                .where(Collection.missing.is_(False), Library.deleted_at.is_(None))
+            ) or 0,
             "authors": db.scalar(select(func.count()).select_from(Author)) or 0,
             "size_bytes": sum(item["size_bytes"] for item in libraries),
             "users": db.scalar(select(func.count()).select_from(User)) or 0,
-            "missing": db.scalar(select(func.count()).select_from(Book).where(Book.missing.is_(True))) or 0,
+            "missing": db.scalar(
+                select(func.count()).select_from(Book)
+                .join(Library, Library.id == Book.library_id)
+                .where(Book.missing.is_(True), Library.deleted_at.is_(None))
+            ) or 0,
         },
     }
 

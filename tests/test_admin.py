@@ -219,6 +219,72 @@ def test_library_edit_form_payload_is_accepted(scanned, admin):
     assert admin.patch(url, json={"description": "x" * 501}).status_code == 422
 
 
+@pytest.mark.parametrize(("folder", "title", "replacement"), [
+    ("Libros", "El Hobbit", "Libros nuevos"),
+    ("Comics", "Spy Family - Tomo 01", "Comics nuevos"),
+])
+def test_deleted_library_keeps_identity_and_reader_state_on_reimport(
+    scanned, admin, reader, folder, title, replacement,
+):
+    library = next(item for item in admin.get("/admin/libraries").json() if item["folder"] == folder)
+    books = admin.get("/books", params={"library": library["slug"]}).json()["items"]
+    book = next(item for item in books if item["title"] == title)
+    original_ids = {item["id"] for item in books}
+    collection_id = book["collection"]["id"] if book["collection"] else None
+    assert admin.patch(
+        f"/admin/books/{book['id']}",
+        json={"description": "Metadatos conservados"},
+    ).status_code == 204
+    user_id = reader.get("/auth/me").json()["id"]
+    assert admin.patch(
+        f"/admin/users/{user_id}",
+        json={"restrict_libraries": True, "library_ids": [library["id"]]},
+    ).status_code == 200
+    assert reader.put(f"/books/{book['id']}/state", json={
+        "status": "read", "is_favorite": True, "reading_page": 1,
+        "reading_total": 20, "bookmarks": [0.25],
+    }).status_code == 200
+
+    deleted = admin.delete(f"/admin/libraries/{library['id']}")
+
+    assert deleted.status_code == 204
+    assert reader.get("/libraries").json() == []
+    assert reader.get(f"/books/{book['id']}").status_code == 404
+    managed = next(item for item in admin.get("/admin/users").json() if item["id"] == user_id)
+    assert managed["library_ids"] == []
+    assert all(item["id"] != library["id"] for item in admin.get("/admin/libraries").json())
+    assert all(item["id"] != library["id"] for item in admin.get("/admin/stats").json()["libraries"])
+
+    assert scanner_module.scan_manager.run().errors == []
+    assert all(item["id"] != library["id"] for item in admin.get("/admin/libraries").json())
+
+    (scanned / folder).rename(scanned / replacement)
+    status = scanner_module.scan_manager.run(deep=True)
+
+    assert status.errors == []
+    assert (status.added, status.removed) == (0, 0)
+    restored_library = next(
+        item for item in admin.get("/admin/libraries").json()
+        if item["folder"] == replacement
+    )
+    restored_ids = {
+        item["id"]
+        for item in admin.get("/books", params={"library": restored_library["slug"]}).json()["items"]
+    }
+    assert restored_ids == original_ids
+    assert admin.patch(
+        f"/admin/users/{user_id}", json={"restrict_libraries": False}
+    ).status_code == 200
+    detail = reader.get(f"/books/{book['id']}").json()
+    assert detail["description"] == "Metadatos conservados"
+    if collection_id is not None:
+        assert detail["collection"]["id"] == collection_id
+    state = detail["state"]
+    assert state["status"] == "read"
+    assert state["is_favorite"] is True
+    assert state["bookmarks"] == [0.25]
+
+
 # ------------------------------------------------------------------- restores
 def _dump_text(*, revision: str = "0008_drop_last_viewed", extra: str = "", end: bool = True, library_columns: tuple[str, ...] = (), book_columns: tuple[str, ...] = (), user_columns: tuple[str, ...] = ()) -> bytes:
     added = {

@@ -370,14 +370,19 @@ class LibraryScanner:
 
     def discover(self) -> list[Library]:
         all_libraries = list(self.db.scalars(select(Library)))
-        remote = [library for library in all_libraries if library.read_only]
+        active = [library for library in all_libraries if library.deleted_at is None]
+        retired_folders = {
+            library.folder.casefold() for library in all_libraries
+            if library.deleted_at is not None and not library.read_only
+        }
+        remote = [library for library in active if library.read_only]
         existing = {
             library.folder.casefold(): library
-            for library in all_libraries
-            if not library.read_only
+            for library in active if not library.read_only
         }
         slugs = {library.slug for library in all_libraries}
         found: set[str] = set()
+        ignored_retired = False
         entries: list[os.DirEntry[str]] | None = None
         if not self.data_dir.is_dir():
             self.status.error(f"No existe la carpeta de libros {self.data_dir}: revisa NAITECA_DATA_DIR en .env.")
@@ -395,6 +400,9 @@ class LibraryScanner:
             if not entry.is_dir(follow_symlinks=False):
                 continue
             folder_key = entry.name.casefold()
+            if folder_key in retired_folders:
+                ignored_retired = True
+                continue
             found.add(folder_key)
             library = existing.get(folder_key)
             if library is None:
@@ -413,7 +421,7 @@ class LibraryScanner:
             elif library.folder != entry.name:
                 library.folder = entry.name
             library.available = True
-        if entries is not None and not found and (existing or not remote):
+        if entries is not None and not found and not ignored_retired and (existing or not remote):
             self.status.error(
                 f"La carpeta de libros {self.data_dir} está vacía: revisa NAITECA_DATA_DIR en .env."
                 if not entries
@@ -589,15 +597,27 @@ class LibraryScanner:
         folder_hash = _hash(folder)
         collection = collections.get(folder_hash)
         if collection is None:
-            name, author = parse_collection_folder(_nfc(folder_name), library.kind)
-            collection = Collection(
-                library_id=library.id, folder=folder, folder_hash=folder_hash,
-                name=name[:255], sort_name=sort_key(name)[:255], author_hint=author,
-                search_text=normalize(f"{name} {author or ''}")[:1024],
-            )
-            self.db.add(collection)
-            self.db.flush()
-            collections[folder_hash] = collection
+            archived = list(self.db.scalars(
+                select(Collection).join(Library).where(
+                    Collection.folder_hash == folder_hash,
+                    Library.deleted_at.is_not(None),
+                ).limit(2)
+            ))
+            if len(archived) == 1:
+                collection = archived[0]
+                collection.library = library
+                collection.missing = False
+                collections[folder_hash] = collection
+            else:
+                name, author = parse_collection_folder(_nfc(folder_name), library.kind)
+                collection = Collection(
+                    library_id=library.id, folder=folder, folder_hash=folder_hash,
+                    name=name[:255], sort_name=sort_key(name)[:255], author_hint=author,
+                    search_text=normalize(f"{name} {author or ''}")[:1024],
+                )
+                self.db.add(collection)
+                self.db.flush()
+                collections[folder_hash] = collection
         if folder_hash not in checked and collection.id in cached_ids:
             checked.add(folder_hash)
             try:
@@ -704,6 +724,17 @@ class LibraryScanner:
                 ]
                 active_candidates = [candidate for candidate in content_candidates if not candidate.missing]
                 book = next(iter(active_candidates or content_candidates), None)
+                if book is None:
+                    archived = list(self.db.scalars(
+                        select(Book).join(Library).where(
+                            Library.deleted_at.is_not(None),
+                            Book.missing.is_(True),
+                            Book.content_hash == digest,
+                            Book.file_size == stat.st_size,
+                        ).limit(2)
+                    ))
+                    if len(archived) == 1:
+                        book = archived[0]
                 if book is None and collection_id is not None and series_index is not None:
                     candidates = []
                     for key, candidate in books.items():
@@ -737,6 +768,8 @@ class LibraryScanner:
             else:
                 previews.purge(book.id)
 
+            book.library = library
+            book.source_id = files.source_id
             book.relative_path = relative
             book.path_hash = path_hash
             book.filename = _nfc(name)[:512]

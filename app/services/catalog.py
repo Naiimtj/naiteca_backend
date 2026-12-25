@@ -61,12 +61,13 @@ def terms(query: str | None) -> list[str]:
 
 
 def visible(user: User):
+    active = Library.deleted_at.is_(None)
     if user.is_admin:
-        return Library.id.is_not(None)
+        return active
     if not user.restrict_libraries:
-        return Library.is_visible.is_(True)
+        return and_(active, Library.is_visible.is_(True))
     granted = select(user_libraries.c.library_id).where(user_libraries.c.user_id == user.id)
-    return and_(Library.is_visible.is_(True), Library.id.in_(granted))
+    return and_(active, Library.is_visible.is_(True), Library.id.in_(granted))
 
 
 def get_library(db: Session, user: User, slug: str) -> Library:
